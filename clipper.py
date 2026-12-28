@@ -1,4 +1,6 @@
 import os
+import re
+import glob
 import json
 import subprocess
 from urllib.parse import urlparse, parse_qs
@@ -30,24 +32,59 @@ def format_time(seconds: float) -> str:
     cs = int((seconds - int(seconds)) * 100)
     return f"{h}:{m:02d}:{s:02d}.{cs:02d}"
 
+def parse_vtt(vtt_path: str):
+    transcript = []
+    with open(vtt_path, "r", encoding="utf-8") as f:
+        content = f.read()
+    time_pat = re.compile(r"(\d+):(\d+):(\d+\.\d+)\s+-->\s+(\d+):(\d+):(\d+\.\d+)")
+    for block in content.split("\n\n"):
+        m = time_pat.search(block)
+        if not m:
+            continue
+        start = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+        end = int(m.group(4)) * 3600 + int(m.group(5)) * 60 + float(m.group(6))
+        lines = [line.strip() for line in block.splitlines() if "-->" not in line and line.strip()]
+        text = re.sub(r"<[^>]+>", "", " ".join(lines)).strip()
+        if text:
+            transcript.append({
+                "text": text,
+                "start": start,
+                "duration": max(0.5, end - start),
+            })
+    return transcript
+
 def fetch_transcript(video_id: str):
     if CUSTOM_TRANSCRIPT:
-        # Spread pasted lines across 4-second blocks so captions still animate
         lines = [line.strip() for line in CUSTOM_TRANSCRIPT.splitlines() if line.strip()]
         return [
             {"text": line, "start": i * 4.0, "duration": 4.0}
             for i, line in enumerate(lines)
         ]
 
-    # Use current YouTubeTranscriptApi instance method with fallback
     try:
         fetched = YouTubeTranscriptApi().fetch(video_id)
         return [
             {"text": snippet.text, "start": snippet.start, "duration": snippet.duration}
             for snippet in fetched
         ]
-    except Exception:
-        return YouTubeTranscriptApi.get_transcript(video_id)
+    except Exception as e:
+        print(f"youtube-transcript-api failed ({e}), trying yt-dlp subtitles...")
+
+    subprocess.run([
+        "yt-dlp",
+        "--write-auto-sub", "--write-sub",
+        "--sub-lang", "en", "--skip-download",
+        "-o", "subs",
+        YOUTUBE_URL,
+    ], check=False)
+
+    vtt_files = sorted(glob.glob("subs*.vtt"))
+    if vtt_files:
+        parsed = parse_vtt(vtt_files[0])
+        if parsed:
+            return parsed
+
+    raise RuntimeError("Could not fetch transcript. Paste it into custom_transcript and re-run.")
 
 def find_viral_clips(transcript_data):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
@@ -73,7 +110,6 @@ Transcript:
 
     response = client.models.generate_content(
         model="gemini-3.5-flash-lite",
-
         contents=prompt,
         config=types.GenerateContentConfig(response_mime_type="application/json"),
     )
@@ -133,11 +169,20 @@ def main():
     print("Downloading source video...")
     subprocess.run([
         "yt-dlp",
+        "-U",
+        "-4",
+        "--extractor-args", "youtube:player_client=android,web",
         "-f", "bestvideo[height<=1080][ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best",
         "--merge-output-format", "mp4",
         "-o", "source.mp4",
-        YOUTUBE_URL
-    ], check=True)
+        YOUTUBE_URL,
+    ], check=False)
+
+    if not os.path.exists("source.mp4"):
+        raise RuntimeError(
+            "YouTube blocked video download on GitHub Actions IP. "
+            "Use the timestamps from the log to clip locally/in CapCut."
+        )
 
     for idx, clip in enumerate(clips, 1):
         start = float(clip["start"])
@@ -149,7 +194,6 @@ def main():
 
         create_ass_subtitle(transcript, start, start + duration, hook_text, ass_file)
 
-        # Cut, center-crop to 9:16 (1080x1920), and burn captions + hook banner
         vf_filter = f"crop=ih*9/16:ih,scale=1080:1920,ass={ass_file}"
         subprocess.run([
             "ffmpeg", "-y",
@@ -159,7 +203,7 @@ def main():
             "-vf", vf_filter,
             "-c:v", "libx264", "-preset", "fast", "-crf", "22",
             "-c:a", "aac", "-b:a", "128k",
-            out_file
+            out_file,
         ], check=True)
         print(f"Rendered: {out_file}")
 
