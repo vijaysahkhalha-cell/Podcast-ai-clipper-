@@ -1,0 +1,50 @@
+name: AI Podcast Clipper
+
+on:
+  workflow_dispatch:
+    inputs:
+      youtube_url:
+        description: 'YouTube Video URL'
+        required: true
+        type: string
+      num_clips:
+        description: 'Number of viral clips (e.g. 3)'
+        required: true
+        default: '3'
+        type: string
+      custom_transcript:
+        description: 'Optional: paste transcript (leave blank to auto-fetch)'
+        required: false
+        type: string
+
+jobs:
+  clip-podcast:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install FFmpeg & dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y ffmpeg
+          pip install -r requirements.txt
+
+      - name: Run AI Clipper
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YOUTUBE_URL: ${{ github.event.inputs.youtube_url }}
+          NUM_CLIPS: ${{ github.event.inputs.num_clips }}
+          CUSTOM_TRANSCRIPT: ${{ github.event.inputs.custom_transcript }}
+        run: python clipper.py
+
+      - name: Upload Viral Clips
+        uses: actions/upload-artifact@v4
+        with:
+          name: viral-podcast-clips
+          path: output/*.mp4
+          retention-days: 1
